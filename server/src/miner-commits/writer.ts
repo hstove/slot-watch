@@ -3,7 +3,8 @@ import { Outbox } from './outbox';
 import { WatcherState } from './state';
 import { CommitStore, StoreError } from './store';
 
-const BATCH_SIZE = 100;
+const MAX_BATCH_SIZE = 100;
+const BATCH_GROWTH = 10;
 /** A single op that keeps failing on its own is dead-lettered after this. */
 const MAX_WRITE_ATTEMPTS = 8;
 /** Let a burst of ops (a block, several commits) coalesce into one batch. */
@@ -28,21 +29,32 @@ export const runWriter = Effect.gen(function* () {
   const store = yield* CommitStore;
   const outbox = yield* Outbox;
   const state = yield* WatcherState;
+  /**
+   * Halves when a batch times out (slow round trips can push a full batch
+   * past the store timeout forever) and grows slowly as batches succeed.
+   */
+  let batchSize = MAX_BATCH_SIZE;
 
   /** Returns how many ops were applied; fails to trigger backoff. */
   const drainBatch = Effect.gen(function* () {
-    const batch = yield* outbox.nextWrites(BATCH_SIZE);
+    const batch = yield* outbox.nextWrites(batchSize);
     if (batch.length === 0) return 0;
     const ops = batch.map((b) => b.op);
     const seqs = batch.map((b) => b.seq);
 
     const batchError = yield* store.apply(ops).pipe(
       Effect.as(null),
-      Effect.catchTag('@errors/StoreError', (error) => Effect.succeed(error))
+      Effect.catchTag('@errors/StoreError', (error) => Effect.succeed(error)),
+      Effect.tapError(() =>
+        Effect.sync(() => {
+          batchSize = Math.max(1, Math.floor(batchSize / 2));
+        })
+      )
     );
     if (batchError === null) {
       yield* outbox.ackWrites(seqs);
       yield* state.count('writesApplied', ops.length);
+      batchSize = Math.min(MAX_BATCH_SIZE, batchSize + BATCH_GROWTH);
       return ops.length;
     }
 
@@ -76,8 +88,8 @@ export const runWriter = Effect.gen(function* () {
   });
 
   const drainAll = Effect.gen(function* () {
-    while ((yield* drainBatch) === BATCH_SIZE) {
-      // keep going while full batches come back
+    while ((yield* drainBatch) > 0) {
+      // keep going until the outbox is empty
     }
   }).pipe(
     Effect.tapError((error) =>
