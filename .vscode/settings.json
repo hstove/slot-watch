@@ -18,4 +18,5 @@
   "tailwindCSS.experimental.configFile": "./client/tailwind.config.js",
   "rust-analyzer.cargo.features": [],
   "typescript.experimental.useTsgo": true,
+  "js/ts.tsdk.path": "node_modules/@typescript/native-preview",
 }
